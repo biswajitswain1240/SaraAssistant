@@ -18,11 +18,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 enum class AssistantState {
@@ -41,13 +42,13 @@ class GeminiLiveClient(
     private val scope: CoroutineScope
 ) {
     private val okHttp = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
     private val gson = Gson()
-    private var webSocket: WebSocket? = null
     private val textBuffer = StringBuilder()
+    private val conversationHistory = mutableListOf<JsonObject>()
     private var singModeActive = false
 
     private val _state = MutableStateFlow(AssistantState.STANDBY)
@@ -65,6 +66,7 @@ class GeminiLiveClient(
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected
 
+    private var activeJob: Job? = null
     private var ttsJob: Job? = null
 
     fun setSingMode(enabled: Boolean) {
@@ -72,86 +74,202 @@ class GeminiLiveClient(
     }
 
     fun connect() {
-        val apiKey = prefs.geminiApiKey
-        if (apiKey.isBlank()) return
-
-        disconnect()
-        val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=$apiKey"
-        val request = Request.Builder().url(url).build()
-
-        webSocket = okHttp.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                _isConnected.value = true
-                sendSetupMessage(webSocket)
-            }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                handleServerMessage(text)
-            }
-
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                _isConnected.value = false
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                _isConnected.value = false
-                _state.value = AssistantState.STANDBY
-            }
-        })
+        _isConnected.value = prefs.geminiApiKey.isNotBlank()
     }
 
-    private fun sendSetupMessage(ws: WebSocket) {
-        val setup = JsonObject().apply {
-            add("setup", JsonObject().apply {
-                addProperty("model", "models/gemini-2.0-flash-exp")
-                add("generationConfig", JsonObject().apply {
-                    // Use TEXT modality so ElevenLabs handles all spoken audio
-                    add("responseModalities", JsonArray().apply { add("TEXT") })
-                    addProperty("temperature", 0.85)
-                })
-                add("systemInstruction", JsonObject().apply {
-                    add("parts", JsonArray().apply {
-                        add(JsonObject().apply {
-                            addProperty(
-                                "text",
-                                PromptBuilder.buildSystemInstruction(
-                                    assistantName = prefs.assistantName,
-                                    gender = prefs.gender,
-                                    persona = PersonaManager.current()
-                                )
-                            )
-                        })
-                    })
-                })
-                add("tools", toolDispatcher.buildToolDeclarations())
-            })
-        }
-        ws.send(gson.toJson(setup))
+    fun disconnect() {
+        activeJob?.cancel()
+        bargeInInterrupt()
+        _isConnected.value = false
     }
 
     fun sendUserText(userText: String) {
-        if (userText.isBlank()) return
-        if (!_isConnected.value) {
-            connect()
+        val cleanInput = userText.trim()
+        if (cleanInput.isEmpty()) return
+
+        val apiKey = prefs.geminiApiKey.trim()
+        if (apiKey.isEmpty()) {
+            _isConnected.value = false
+            _lastReply.value = "Please add your Gemini API Key in Settings first."
+            return
         }
+
+        _isConnected.value = true
         bargeInInterrupt()
-        _lastTranscript.value = userText
+        activeJob?.cancel()
+        _lastTranscript.value = cleanInput
         _state.value = AssistantState.THINKING
 
-        val msg = JsonObject().apply {
-            add("clientContent", JsonObject().apply {
-                add("turns", JsonArray().apply {
-                    add(JsonObject().apply {
-                        addProperty("role", "user")
-                        add("parts", JsonArray().apply {
-                            add(JsonObject().apply { addProperty("text", userText) })
-                        })
+        // Append user turn to history (keep last 20 turns)
+        conversationHistory.add(JsonObject().apply {
+            addProperty("role", "user")
+            add("parts", JsonArray().apply {
+                add(JsonObject().apply { addProperty("text", cleanInput) })
+            })
+        })
+        while (conversationHistory.size > 20) {
+            conversationHistory.removeAt(0)
+        }
+
+        activeJob = scope.launch {
+            runTurnLoop(apiKey)
+        }
+    }
+
+    private suspend fun runTurnLoop(apiKey: String) {
+        var safetyLoops = 0
+        while (safetyLoops < 8) {
+            safetyLoops++
+            val (fullReplyText, functionCalls) = streamGeminiOnce(apiKey)
+            if (fullReplyText.isNotEmpty()) {
+                conversationHistory.add(JsonObject().apply {
+                    addProperty("role", "model")
+                    add("parts", JsonArray().apply {
+                        add(JsonObject().apply { addProperty("text", fullReplyText) })
                     })
                 })
-                addProperty("turnComplete", true)
+            }
+
+            if (functionCalls.isEmpty()) {
+                flushRemainingBuffer()
+                break
+            }
+
+            // Record model tool call in history & execute tools
+            val modelParts = JsonArray()
+            val fnResponseParts = JsonArray()
+            for (call in functionCalls) {
+                val name = call.get("name")?.asString ?: continue
+                val args = call.getAsJsonObject("args") ?: JsonObject()
+                modelParts.add(JsonObject().apply {
+                    add("functionCall", JsonObject().apply {
+                        addProperty("name", name)
+                        add("args", args)
+                    })
+                })
+                val toolRes = toolDispatcher.dispatch(name, args)
+                fnResponseParts.add(JsonObject().apply {
+                    add("functionResponse", JsonObject().apply {
+                        addProperty("name", name)
+                        add("response", toolRes)
+                    })
+                })
+            }
+
+            conversationHistory.add(JsonObject().apply {
+                addProperty("role", "model")
+                add("parts", modelParts)
+            })
+            conversationHistory.add(JsonObject().apply {
+                addProperty("role", "user")
+                add("parts", fnResponseParts)
             })
         }
-        webSocket?.send(gson.toJson(msg))
+    }
+
+    private suspend fun streamGeminiOnce(apiKey: String): Pair<String, List<JsonObject>> = withContext(Dispatchers.IO) {
+        val modelsToTry = listOf("gemini-2.5-flash", "gemini-2.0-flash")
+        val collectedText = StringBuilder()
+        val collectedCalls = mutableListOf<JsonObject>()
+
+        val payload = JsonObject().apply {
+            add("systemInstruction", JsonObject().apply {
+                add("parts", JsonArray().apply {
+                    add(JsonObject().apply {
+                        addProperty(
+                            "text",
+                            PromptBuilder.buildSystemInstruction(
+                                assistantName = prefs.assistantName,
+                                gender = prefs.gender,
+                                persona = PersonaManager.current()
+                            )
+                        )
+                    })
+                })
+            })
+            val contentsArr = JsonArray()
+            conversationHistory.forEach { contentsArr.add(it) }
+            add("contents", contentsArr)
+            add("tools", toolDispatcher.buildToolDeclarations())
+            add("generationConfig", JsonObject().apply {
+                addProperty("temperature", 0.85)
+                addProperty("maxOutputTokens", 300)
+            })
+        }
+
+        val body = gson.toJson(payload).toRequestBody("application/json".toMediaType())
+
+        var lastError = ""
+        for (model in modelsToTry) {
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse&key=$apiKey"
+            val req = Request.Builder().url(url).post(body).build()
+            try {
+                okHttp.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errBody = resp.body?.string().orEmpty()
+                        lastError = "HTTP ${resp.code}: ${extractErrorMessage(errBody)}"
+                        if (resp.code == 404) {
+                            return@use // try fallback model
+                        }
+                        _isConnected.value = resp.code != 401 && resp.code != 403
+                        _lastReply.value = "Gemini error ($lastError)"
+                        _state.value = AssistantState.STANDBY
+                        return@withContext Pair("", emptyList())
+                    }
+
+                    _isConnected.value = true
+                    val stream = resp.body?.byteStream() ?: return@withContext Pair("", emptyList())
+                    val reader = BufferedReader(InputStreamReader(stream))
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        val raw = line?.trim().orEmpty()
+                        if (!raw.startsWith("data:")) continue
+                        val jsonStr = raw.removePrefix("data:").trim()
+                        if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
+
+                        val root = try {
+                            JsonParser.parseString(jsonStr).asJsonObject
+                        } catch (_: Throwable) {
+                            null
+                        } ?: continue
+
+                        val candidates = root.getAsJsonArray("candidates") ?: continue
+                        val content = candidates.firstOrNull()?.asJsonObject?.getAsJsonObject("content") ?: continue
+                        val parts = content.getAsJsonArray("parts") ?: continue
+                        for (p in parts) {
+                            val partObj = p.asJsonObject
+                            val txt = partObj.get("text")?.asString
+                            if (!txt.isNullOrEmpty()) {
+                                collectedText.append(txt)
+                                processTextChunk(txt)
+                            }
+                            val fnCall = partObj.getAsJsonObject("functionCall")
+                            if (fnCall != null) {
+                                collectedCalls.add(fnCall)
+                            }
+                        }
+                    }
+                    return@withContext Pair(collectedText.toString(), collectedCalls)
+                }
+            } catch (t: Throwable) {
+                lastError = t.message ?: "Network error"
+            }
+        }
+
+        if (lastError.isNotEmpty()) {
+            _lastReply.value = "Connection error: $lastError"
+            _state.value = AssistantState.STANDBY
+        }
+        Pair(collectedText.toString(), collectedCalls)
+    }
+
+    private fun extractErrorMessage(raw: String): String {
+        return try {
+            val obj = JsonParser.parseString(raw).asJsonObject
+            obj.getAsJsonObject("error")?.get("message")?.asString ?: raw.take(120)
+        } catch (_: Throwable) {
+            raw.take(120)
+        }
     }
 
     fun bargeInInterrupt() {
@@ -161,48 +279,8 @@ class GeminiLiveClient(
         ttsJob?.cancel()
     }
 
-    private fun handleServerMessage(rawJson: String) {
-        try {
-            val root = JsonParser.parseString(rawJson).asJsonObject
-            val serverContent = root.getAsJsonObject("serverContent")
-            if (serverContent != null) {
-                if (serverContent.get("interrupted")?.asBoolean == true) {
-                    bargeInInterrupt()
-                    _state.value = AssistantState.LISTENING
-                    return
-                }
-
-                val modelTurn = serverContent.getAsJsonObject("modelTurn")
-                val parts = modelTurn?.getAsJsonArray("parts")
-                parts?.forEach { elem ->
-                    val part = elem.asJsonObject
-                    val textChunk = part.get("text")?.asString
-                    if (!textChunk.isNullOrEmpty()) {
-                        processTextChunk(textChunk)
-                    }
-                }
-
-                if (serverContent.get("turnComplete")?.asBoolean == true) {
-                    flushRemainingBuffer()
-                }
-            }
-
-            val toolCall = root.getAsJsonObject("toolCall")
-            if (toolCall != null) {
-                val calls = toolCall.getAsJsonArray("functionCalls")
-                if (calls != null) {
-                    scope.launch {
-                        handleToolCalls(calls)
-                    }
-                }
-            }
-        } catch (_: Throwable) {
-        }
-    }
-
     private fun processTextChunk(chunk: String) {
         textBuffer.append(chunk)
-        // Extract [emotion:...] tag if present at start
         val rawStr = textBuffer.toString()
         val emotionRegex = Regex("^\\s*\\[emotion:([a-zA-Z_]+)\\]\\s*")
         val match = emotionRegex.find(rawStr)
@@ -211,7 +289,6 @@ class GeminiLiveClient(
             textBuffer.delete(0, match.range.last + 1)
         }
 
-        // Flush on clause boundary (., ,, ?, !) or ~12 words
         val buffered = textBuffer.toString()
         val wordCount = buffered.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.size
         val hasBoundary = buffered.indexOfAny(charArrayOf('.', '?', '!', ',', '\n')) >= 0
@@ -262,44 +339,22 @@ class GeminiLiveClient(
         }
     }
 
-    private suspend fun handleToolCalls(calls: JsonArray) {
-        val responses = JsonArray()
-        for (elem in calls) {
-            val callObj = elem.asJsonObject
-            val id = callObj.get("id")?.asString ?: ""
-            val name = callObj.get("name")?.asString ?: ""
-            val args = callObj.getAsJsonObject("args") ?: JsonObject()
-            val resObj = toolDispatcher.dispatch(name, args)
-            responses.add(JsonObject().apply {
-                addProperty("id", id)
-                addProperty("name", name)
-                add("response", resObj)
-            })
-        }
-        val payload = JsonObject().apply {
-            add("toolResponse", JsonObject().apply {
-                add("functionResponses", responses)
-            })
-        }
-        webSocket?.send(gson.toJson(payload))
-    }
-
-    fun disconnect() {
-        webSocket?.close(1000, "Client disconnect")
-        webSocket = null
-        _isConnected.value = false
-    }
-
     suspend fun testConnection(apiKey: String): Result<String> = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) return@withContext Result.failure(IllegalArgumentException("API key is empty"))
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) return@withContext Result.failure(IllegalArgumentException("API key is empty"))
         try {
             val req = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey")
+                .url("https://generativelanguage.googleapis.com/v1beta/models?key=$cleanKey")
                 .get()
                 .build()
             okHttp.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) Result.success("Gemini API connected")
-                else Result.failure(Exception("HTTP ${resp.code}"))
+                if (resp.isSuccessful) {
+                    _isConnected.value = true
+                    Result.success("Gemini API connected")
+                } else {
+                    val detail = extractErrorMessage(resp.body?.string().orEmpty())
+                    Result.failure(Exception("HTTP ${resp.code}: $detail"))
+                }
             }
         } catch (t: Throwable) {
             Result.failure(t)

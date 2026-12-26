@@ -99,25 +99,38 @@ class AvatarRenderer(
     }
 
     private fun setupStudioLighting() {
+        // Soft ambient studio light so shadowed side of face is never pitch-black
+        val indirectLight = com.google.android.filament.IndirectLight.Builder()
+            .irradiance(
+                1,
+                floatArrayOf(0.55f, 0.50f, 0.48f)
+            )
+            .intensity(40_000f)
+            .build(engine)
+        scene.indirectLight = indirectLight
+
+        // Front-left key light
         LightManager.Builder(LightManager.Type.DIRECTIONAL)
             .color(1.0f, 0.96f, 0.92f)
-            .intensity(95_000f)
-            .direction(-0.4f, -0.5f, -0.8f)
+            .intensity(90_000f)
+            .direction(0.25f, -0.30f, -0.92f)
             .castShadows(false)
             .build(engine, keyLight)
         scene.addEntity(keyLight)
 
+        // Front-right soft fill light
         LightManager.Builder(LightManager.Type.DIRECTIONAL)
-            .color(0.85f, 0.90f, 1.0f)
-            .intensity(45_000f)
-            .direction(0.6f, -0.2f, -0.6f)
+            .color(0.92f, 0.94f, 1.0f)
+            .intensity(65_000f)
+            .direction(-0.45f, -0.15f, -0.88f)
             .castShadows(false)
             .build(engine, fillLight)
         scene.addEntity(fillLight)
 
+        // Subtle rim light
         LightManager.Builder(LightManager.Type.DIRECTIONAL)
             .color(1.0f, 1.0f, 1.0f)
-            .intensity(55_000f)
+            .intensity(45_000f)
             .direction(0.0f, 0.4f, 0.9f)
             .castShadows(false)
             .build(engine, rimLight)
