@@ -75,10 +75,10 @@ class ElevenLabsClient(
         isFemale: Boolean,
         expectedGen: Int,
         applyAutoTune: Boolean = false
-    ) {
+    ): Boolean {
         val cleanKey = apiKey.trim()
-        if (cleanKey.isBlank() || sentence.isBlank()) return
-        if (pcmPlayer.currentGeneration() != expectedGen) return
+        if (cleanKey.isBlank() || sentence.isBlank()) return false
+        if (pcmPlayer.currentGeneration() != expectedGen) return false
 
         val settings = if (isFemale) {
             VoiceSettings(
@@ -111,40 +111,45 @@ class ElevenLabsClient(
             .post(bodyJson.toRequestBody("application/json".toMediaType()))
             .build()
 
-        withContext(Dispatchers.IO) {
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@withContext
-                val stream = response.body?.byteStream() ?: return@withContext
-                val reader = BufferedReader(InputStreamReader(stream))
-                val baseOffsetMs = pcmPlayer.writtenDurationMs()
+        return withContext(Dispatchers.IO) {
+            try {
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@withContext false
+                    val stream = response.body?.byteStream() ?: return@withContext false
+                    val reader = BufferedReader(InputStreamReader(stream))
+                    val baseOffsetMs = pcmPlayer.writtenDurationMs()
 
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    if (pcmPlayer.currentGeneration() != expectedGen) break
-                    val raw = line?.trim().orEmpty()
-                    if (raw.isEmpty()) continue
-                    val chunk = try {
-                        gson.fromJson(raw, StreamTimestampChunk::class.java)
-                    } catch (_: Throwable) {
-                        null
-                    } ?: continue
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        if (pcmPlayer.currentGeneration() != expectedGen) break
+                        val raw = line?.trim().orEmpty()
+                        if (raw.isEmpty()) continue
+                        val chunk = try {
+                            gson.fromJson(raw, StreamTimestampChunk::class.java)
+                        } catch (_: Throwable) {
+                            null
+                        } ?: continue
 
-                    val align = chunk.alignment
-                    if (align?.characters != null && align.startTimes != null && align.endTimes != null) {
-                        val frames = VisemeMapper.buildTimelineFromAlignment(
-                            align.characters,
-                            align.startTimes,
-                            align.endTimes
-                        )
-                        visemeTimeline.appendFrames(frames, baseOffsetMs)
+                        val align = chunk.alignment
+                        if (align?.characters != null && align.startTimes != null && align.endTimes != null) {
+                            val frames = VisemeMapper.buildTimelineFromAlignment(
+                                align.characters,
+                                align.startTimes,
+                                align.endTimes
+                            )
+                            visemeTimeline.appendFrames(frames, baseOffsetMs)
+                        }
+
+                        val audioB64 = chunk.audioBase64
+                        if (!audioB64.isNullOrEmpty()) {
+                            val pcmBytes = Base64.decode(audioB64, Base64.DEFAULT)
+                            pcmPlayer.writePcm(pcmBytes, expectedGen, applyAutoTune)
+                        }
                     }
-
-                    val audioB64 = chunk.audioBase64
-                    if (!audioB64.isNullOrEmpty()) {
-                        val pcmBytes = Base64.decode(audioB64, Base64.DEFAULT)
-                        pcmPlayer.writePcm(pcmBytes, expectedGen, applyAutoTune)
-                    }
+                    true
                 }
+            } catch (_: Throwable) {
+                false
             }
         }
     }

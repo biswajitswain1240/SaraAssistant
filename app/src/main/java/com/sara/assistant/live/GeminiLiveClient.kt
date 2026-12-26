@@ -39,7 +39,8 @@ class GeminiLiveClient(
     private val visemeTimeline: VisemeTimeline,
     private val elevenLabsClient: ElevenLabsClient,
     private val toolDispatcher: ToolDispatcher,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val onFallbackSpeak: (String, Boolean, () -> Unit) -> Unit = { _, _, onDone -> onDone() }
 ) {
     private val okHttp = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -325,15 +326,29 @@ class GeminiLiveClient(
             prevJob?.join()
             if (pcmPlayer.currentGeneration() != expectedGen) return@launch
             val voiceId = PersonaManager.current().voiceIdOverrideOrNull ?: prefs.activeVoiceId
-            elevenLabsClient.speakSentence(
+            val isFemale = prefs.gender == SaraPreferences.GENDER_FEMALE
+            val ok = elevenLabsClient.speakSentence(
                 apiKey = prefs.elevenLabsApiKey,
                 voiceId = voiceId,
                 sentence = clean,
-                isFemale = prefs.gender == SaraPreferences.GENDER_FEMALE,
+                isFemale = isFemale,
                 expectedGen = expectedGen,
                 applyAutoTune = singModeActive && prefs.autoTuneEnabled
             )
-            if (!pcmPlayer.isPlaying) {
+            if (!ok && pcmPlayer.currentGeneration() == expectedGen) {
+                // Build synthetic character viseme timeline so avatar lips still move naturally
+                val chars = clean.map { it.toString() }
+                val starts = clean.indices.map { it * 0.065 }
+                val ends = clean.indices.map { (it + 1) * 0.065 }
+                visemeTimeline.appendFrames(
+                    com.sara.assistant.audio.VisemeMapper.buildTimelineFromAlignment(chars, starts, ends)
+                )
+                onFallbackSpeak(clean, isFemale) {
+                    if (!pcmPlayer.isPlaying) {
+                        _state.value = AssistantState.STANDBY
+                    }
+                }
+            } else if (!pcmPlayer.isPlaying) {
                 _state.value = AssistantState.STANDBY
             }
         }

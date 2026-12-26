@@ -206,8 +206,8 @@ class AvatarRenderer(
                 }
             }
 
-            // Apply idle breathing & head micro-drift
-            val (breathY, yawDeg, pitchDeg) = blendShapeController.computeIdleHeadTransform(frameTimeNanos, assistantState)
+            // Apply idle breathing & expressive talk-time head reactions
+            val (breathY, yawDeg, pitchDeg) = blendShapeController.computeIdleHeadTransform(frameTimeNanos, assistantState, emotionTag)
             val tm = engine.transformManager
             val rootInst = tm.getInstance(asset.root)
             if (rootInst != 0) {
