@@ -2,6 +2,7 @@ package com.sara.assistant.tts
 
 import android.util.Base64
 import com.google.gson.Gson
+import com.google.gson.JsonParser
 import com.google.gson.annotations.SerializedName
 import com.sara.assistant.audio.PcmPlayer
 import com.sara.assistant.audio.VisemeMapper
@@ -75,10 +76,10 @@ class ElevenLabsClient(
         expectedGen: Int,
         applyAutoTune: Boolean = false
     ) {
-        if (apiKey.isBlank() || sentence.isBlank()) return
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank() || sentence.isBlank()) return
         if (pcmPlayer.currentGeneration() != expectedGen) return
 
-        // Female: warm/cute expressive tuning; Male: calmer tuning
         val settings = if (isFemale) {
             VoiceSettings(
                 stability = 0.35,
@@ -105,7 +106,7 @@ class ElevenLabsClient(
 
         val request = Request.Builder()
             .url("https://api.elevenlabs.io/v1/text-to-speech/$voiceId/stream/with-timestamps?output_format=pcm_24000")
-            .addHeader("xi-api-key", apiKey)
+            .addHeader("xi-api-key", cleanKey)
             .addHeader("Content-Type", "application/json")
             .post(bodyJson.toRequestBody("application/json".toMediaType()))
             .build()
@@ -149,18 +150,21 @@ class ElevenLabsClient(
     }
 
     suspend fun fetchVoices(apiKey: String): Result<List<ElevenLabsVoice>> = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) return@withContext Result.failure(IllegalArgumentException("API key is empty"))
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) return@withContext Result.failure(IllegalArgumentException("API key is empty"))
         try {
             val req = Request.Builder()
                 .url("https://api.elevenlabs.io/v1/voices")
-                .addHeader("xi-api-key", apiKey)
+                .addHeader("xi-api-key", cleanKey)
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->
+                val rawBody = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return@withContext Result.failure(Exception("HTTP ${resp.code}"))
+                    val detail = extractErrorDetail(rawBody)
+                    return@withContext Result.failure(Exception("HTTP ${resp.code}: $detail"))
                 }
-                val parsed = gson.fromJson(resp.body?.string().orEmpty(), VoicesResponse::class.java)
+                val parsed = gson.fromJson(rawBody, VoicesResponse::class.java)
                 val list = parsed.voices?.map {
                     ElevenLabsVoice(it.voiceId, it.name, it.category ?: "custom")
                 } ?: emptyList()
@@ -171,7 +175,48 @@ class ElevenLabsClient(
         }
     }
 
-    suspend fun testConnection(apiKey: String): Result<String> {
-        return fetchVoices(apiKey).map { "Connected (${it.size} voices)" }
+    suspend fun testConnection(apiKey: String): Result<String> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) return@withContext Result.failure(IllegalArgumentException("API key is empty"))
+
+        // First try GET /v1/voices
+        val voicesRes = fetchVoices(cleanKey)
+        if (voicesRes.isSuccess) {
+            val count = voicesRes.getOrNull()?.size ?: 0
+            return@withContext Result.success("Connected ($count voices available)")
+        }
+
+        // Fallback: some scoped keys have TTS permission without voices_read; verify via /v1/user
+        try {
+            val userReq = Request.Builder()
+                .url("https://api.elevenlabs.io/v1/user")
+                .addHeader("xi-api-key", cleanKey)
+                .get()
+                .build()
+            client.newCall(userReq).execute().use { resp ->
+                val rawBody = resp.body?.string().orEmpty()
+                if (resp.isSuccessful) {
+                    return@withContext Result.success("Connected (TTS key valid; enable 'voices_read' to list voices)")
+                }
+                val detail = extractErrorDetail(rawBody)
+                return@withContext Result.failure(Exception("HTTP ${resp.code}: $detail"))
+            }
+        } catch (t: Throwable) {
+            return@withContext Result.failure(t)
+        }
+    }
+
+    private fun extractErrorDetail(rawBody: String): String {
+        return try {
+            val obj = JsonParser.parseString(rawBody).asJsonObject
+            val detail = obj.get("detail")
+            when {
+                detail == null -> rawBody.take(120)
+                detail.isJsonObject -> detail.asJsonObject.get("message")?.asString ?: rawBody.take(120)
+                else -> detail.asString
+            }
+        } catch (_: Throwable) {
+            if (rawBody.isBlank()) "Invalid or unauthorized API key" else rawBody.take(120)
+        }
     }
 }

@@ -235,6 +235,7 @@ class MainActivity : ComponentActivity() {
         if (isListeningMic) {
             speechRecognizer?.stopListening()
             isListeningMic = false
+            SaraForegroundService.isForegroundMicPaused = false
         } else {
             geminiClient.bargeInInterrupt()
             startVoiceRecognition()
@@ -243,6 +244,7 @@ class MainActivity : ComponentActivity() {
 
     private fun startVoiceRecognition() {
         if (!SpeechRecognizer.isRecognitionAvailable(this)) return
+        SaraForegroundService.isForegroundMicPaused = true
         isListeningMic = true
         speechRecognizer?.destroy()
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
@@ -251,10 +253,17 @@ class MainActivity : ComponentActivity() {
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() { isListeningMic = false }
-                override fun onError(error: Int) { isListeningMic = false }
+                override fun onEndOfSpeech() {
+                    isListeningMic = false
+                    SaraForegroundService.isForegroundMicPaused = false
+                }
+                override fun onError(error: Int) {
+                    isListeningMic = false
+                    SaraForegroundService.isForegroundMicPaused = false
+                }
                 override fun onResults(results: Bundle?) {
                     isListeningMic = false
+                    SaraForegroundService.isForegroundMicPaused = false
                     val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
                     if (!text.isNullOrBlank()) {
                         geminiClient.sendUserText(text)

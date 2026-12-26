@@ -1,11 +1,16 @@
 package com.sara.assistant.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -14,12 +19,16 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.sara.assistant.MainActivity
 import com.sara.assistant.data.SaraPreferences
+import kotlin.concurrent.thread
+import kotlin.math.sqrt
 
 /**
- * Always-on foreground service that keeps Sara ready 24/7 and listens for the
- * wake word "Sara" to wake and forward commands to the live assistant.
+ * Always-on foreground service using a steady AudioRecord VAD loop so the microphone
+ * stays smoothly open without Android SpeechRecognizer on/off flickering.
+ * SpeechRecognizer is only invoked briefly when actual speech energy is detected.
  */
 class SaraForegroundService : Service() {
 
@@ -28,12 +37,20 @@ class SaraForegroundService : Service() {
         const val NOTIF_ID = 1001
         const val ACTION_WAKE_TRIGGERED = "com.sara.assistant.WAKE_TRIGGERED"
         const val EXTRA_COMMAND = "wake_command"
+
+        @Volatile
+        var isForegroundMicPaused: Boolean = false
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var speechRecognizer: SpeechRecognizer? = null
     private lateinit var prefs: SaraPreferences
-    private var isListeningLoopActive = false
+
+    @Volatile
+    private var isLoopRunning = false
+    @Volatile
+    private var isRecognizingUtterance = false
+    private var vadThread: Thread? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -43,83 +60,150 @@ class SaraForegroundService : Service() {
         createNotificationChannel()
         startForeground(NOTIF_ID, buildNotification())
         if (prefs.wakeWordEnabled) {
-            startWakeWordLoop()
+            startVadLoop()
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (prefs.wakeWordEnabled && !isListeningLoopActive) {
-            startWakeWordLoop()
-        } else if (!prefs.wakeWordEnabled && isListeningLoopActive) {
-            stopWakeWordLoop()
+        if (prefs.wakeWordEnabled && !isLoopRunning) {
+            startVadLoop()
+        } else if (!prefs.wakeWordEnabled && isLoopRunning) {
+            stopVadLoop()
         }
         return START_STICKY
     }
 
-    private fun startWakeWordLoop() {
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) return
-        isListeningLoopActive = true
-        mainHandler.post { initAndListen() }
-    }
+    private fun startVadLoop() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+        if (isLoopRunning) return
+        isLoopRunning = true
 
-    private fun stopWakeWordLoop() {
-        isListeningLoopActive = false
-        mainHandler.post {
-            speechRecognizer?.destroy()
-            speechRecognizer = null
+        vadThread = thread(start = true, name = "SaraVadThread") {
+            val sampleRate = 16000
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(3200)
+
+            var recorder: AudioRecord? = null
+            try {
+                recorder = AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf
+                )
+                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    isLoopRunning = false
+                    return@thread
+                }
+                recorder.startRecording()
+                val buf = ShortArray(1600) // 100ms chunks
+                var consecutiveLoudFrames = 0
+
+                while (isLoopRunning) {
+                    if (isForegroundMicPaused || isRecognizingUtterance) {
+                        Thread.sleep(250)
+                        continue
+                    }
+                    val read = recorder.read(buf, 0, buf.size)
+                    if (read > 0) {
+                        var sumSq = 0.0
+                        for (i in 0 until read) {
+                            val s = buf[i].toDouble()
+                            sumSq += s * s
+                        }
+                        val rms = sqrt(sumSq / read)
+                        if (rms > 1400.0) {
+                            consecutiveLoudFrames++
+                            if (consecutiveLoudFrames >= 2) {
+                                consecutiveLoudFrames = 0
+                                recorder.stop()
+                                triggerSingleUtteranceCheck()
+                                // Wait until SpeechRecognizer finishes
+                                while (isRecognizingUtterance && isLoopRunning) {
+                                    Thread.sleep(150)
+                                }
+                                if (isLoopRunning) {
+                                    recorder.startRecording()
+                                }
+                            }
+                        } else {
+                            consecutiveLoudFrames = 0
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try {
+                    recorder?.stop()
+                    recorder?.release()
+                } catch (_: Throwable) {
+                }
+            }
         }
     }
 
-    private fun initAndListen() {
-        if (!isListeningLoopActive) return
-        try {
-            speechRecognizer?.destroy()
-            val sr = SpeechRecognizer.createSpeechRecognizer(this)
-            speechRecognizer = sr
-            sr.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {}
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {}
-                override fun onError(error: Int) {
-                    if (isListeningLoopActive) {
-                        mainHandler.postDelayed({ initAndListen() }, 900)
+    private fun triggerSingleUtteranceCheck() {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) return
+        isRecognizingUtterance = true
+        mainHandler.post {
+            try {
+                speechRecognizer?.destroy()
+                val sr = SpeechRecognizer.createSpeechRecognizer(this)
+                speechRecognizer = sr
+                sr.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {}
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() {}
+                    override fun onError(error: Int) {
+                        isRecognizingUtterance = false
                     }
-                }
 
-                override fun onResults(results: Bundle?) {
-                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val heard = matches?.firstOrNull()?.trim().orEmpty()
-                    val wakeWord = prefs.assistantName.lowercase()
-                    if (heard.lowercase().contains(wakeWord) || heard.lowercase().contains("सारा")) {
-                        val cmd = heard.replace(Regex("(?i)\\b${Regex.escape(wakeWord)}\\b"), "").trim()
-                        val wakeIntent = Intent(this@SaraForegroundService, MainActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                            action = ACTION_WAKE_TRIGGERED
-                            putExtra(EXTRA_COMMAND, cmd)
+                    override fun onResults(results: Bundle?) {
+                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val heard = matches?.firstOrNull()?.trim().orEmpty()
+                        val wakeWord = prefs.assistantName.lowercase()
+                        if (heard.lowercase().contains(wakeWord) || heard.lowercase().contains("सारा")) {
+                            val cmd = heard.replace(Regex("(?i)\\b${Regex.escape(wakeWord)}\\b"), "").trim()
+                            val wakeIntent = Intent(this@SaraForegroundService, MainActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                action = ACTION_WAKE_TRIGGERED
+                                putExtra(EXTRA_COMMAND, cmd)
+                            }
+                            startActivity(wakeIntent)
                         }
-                        startActivity(wakeIntent)
+                        isRecognizingUtterance = false
                     }
-                    if (isListeningLoopActive) {
-                        mainHandler.postDelayed({ initAndListen() }, 400)
-                    }
+
+                    override fun onPartialResults(partialResults: Bundle?) {}
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 }
-
-                override fun onPartialResults(partialResults: Bundle?) {}
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
-
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                sr.startListening(intent)
+            } catch (_: Throwable) {
+                isRecognizingUtterance = false
             }
-            sr.startListening(intent)
-        } catch (_: Throwable) {
-            if (isListeningLoopActive) {
-                mainHandler.postDelayed({ initAndListen() }, 2000)
-            }
+        }
+    }
+
+    private fun stopVadLoop() {
+        isLoopRunning = false
+        vadThread?.interrupt()
+        vadThread = null
+        mainHandler.post {
+            speechRecognizer?.destroy()
+            speechRecognizer = null
         }
     }
 
@@ -143,7 +227,7 @@ class SaraForegroundService : Service() {
             PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Sara is listening")
+            .setContentTitle("Sara is ready")
             .setContentText("Say \"Sara\" anytime to talk")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openIntent)
@@ -152,7 +236,7 @@ class SaraForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        stopWakeWordLoop()
+        stopVadLoop()
         super.onDestroy()
     }
 }
