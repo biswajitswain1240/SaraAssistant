@@ -165,6 +165,20 @@ class AvatarRenderer(
             scene.addEntities(asset.entities)
             currentAsset = asset
 
+            val box = asset.boundingBox
+            val cx = box.center[0].toDouble()
+            val cy = box.center[1].toDouble()
+            val cz = box.center[2].toDouble()
+            val height = (box.halfExtent[1] * 2f).toDouble().coerceAtLeast(0.2)
+            // Frame the head + upper shoulders cleanly
+            val headY = cy + box.halfExtent[1].toDouble() - height * 0.115
+            val dist = height * 0.28
+            camera.lookAt(
+                cx, headY, cz + dist,
+                cx, headY - height * 0.015, cz,
+                0.0, 1.0, 0.0
+            )
+
             val rm = engine.renderableManager
             for (entity in asset.entities) {
                 val inst = rm.getInstance(entity)

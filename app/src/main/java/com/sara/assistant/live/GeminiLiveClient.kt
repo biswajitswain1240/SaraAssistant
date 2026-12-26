@@ -168,8 +168,40 @@ class GeminiLiveClient(
         }
     }
 
+    private fun discoverFlashModel(apiKey: String): String? {
+        return try {
+            val req = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey")
+                .get()
+                .build()
+            okHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val root = JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject
+                val models = root.getAsJsonArray("models") ?: return null
+                val candidates = mutableListOf<String>()
+                for (m in models) {
+                    val obj = m.asJsonObject
+                    val name = obj.get("name")?.asString?.removePrefix("models/") ?: continue
+                    val methods = obj.getAsJsonArray("supportedGenerationMethods")?.map { it.asString }.orEmpty()
+                    if ("generateContent" in methods && name.contains("flash", ignoreCase = true) && !name.contains("tts", ignoreCase = true)) {
+                        candidates.add(name)
+                    }
+                }
+                candidates.firstOrNull { it.startsWith("gemini-3") }
+                    ?: candidates.firstOrNull { it.startsWith("gemini-2.5") }
+                    ?: candidates.firstOrNull()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private suspend fun streamGeminiOnce(apiKey: String): Pair<String, List<JsonObject>> = withContext(Dispatchers.IO) {
-        val modelsToTry = listOf("gemini-2.5-flash", "gemini-2.0-flash")
+        val modelsToTry = mutableListOf("gemini-3.8-flash", "gemini-2.5-flash")
+        val discovered = discoverFlashModel(apiKey)
+        if (discovered != null && !modelsToTry.contains(discovered)) {
+            modelsToTry.add(0, discovered)
+        }
         val collectedText = StringBuilder()
         val collectedCalls = mutableListOf<JsonObject>()
 
