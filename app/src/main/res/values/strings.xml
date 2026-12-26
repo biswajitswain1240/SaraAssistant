@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sara Assistant</string>
+    <string name="accessibility_service_description">Allows Sara to read on-screen elements, tap, type, scroll, and help you control your phone hands-free.</string>
+</resources>

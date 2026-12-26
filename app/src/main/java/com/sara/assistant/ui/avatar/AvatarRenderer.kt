@@ -1,0 +1,237 @@
+package com.sara.assistant.ui.avatar
+
+import android.content.Context
+import android.opengl.Matrix
+import android.view.Choreographer
+import android.view.SurfaceView
+import com.google.android.filament.Camera
+import com.google.android.filament.Engine
+import com.google.android.filament.EntityManager
+import com.google.android.filament.LightManager
+import com.google.android.filament.Renderer
+import com.google.android.filament.Scene
+import com.google.android.filament.SwapChain
+import com.google.android.filament.View
+import com.google.android.filament.Viewport
+import com.google.android.filament.android.UiHelper
+import com.google.android.filament.gltfio.AssetLoader
+import com.google.android.filament.gltfio.FilamentAsset
+import com.google.android.filament.gltfio.MaterialProvider
+import com.google.android.filament.gltfio.ResourceLoader
+import com.google.android.filament.gltfio.UbershaderProvider
+import com.google.android.filament.utils.Utils
+import com.sara.assistant.data.EmotionTag
+import com.sara.assistant.live.AssistantState
+import java.nio.ByteBuffer
+
+class AvatarRenderer(
+    private val context: Context,
+    private val surfaceView: SurfaceView,
+    private val blendShapeController: BlendShapeController
+) : Choreographer.FrameCallback {
+
+    companion object {
+        init {
+            Utils.init()
+        }
+    }
+
+    private val engine: Engine = Engine.create()
+    private val renderer: Renderer = engine.createRenderer()
+    private val scene: Scene = engine.createScene()
+    private val view: View = engine.createView()
+    private val camera: Camera = engine.createCamera(EntityManager.get().create())
+    private val uiHelper = UiHelper(UiHelper.ContextErrorPolicy.DONT_CHECK)
+    private var swapChain: SwapChain? = null
+
+    private val materialProvider: MaterialProvider = UbershaderProvider(engine)
+    private val assetLoader = AssetLoader(engine, materialProvider, EntityManager.get())
+    private val resourceLoader = ResourceLoader(engine)
+    private var currentAsset: FilamentAsset? = null
+    private var headEntity: Int = 0
+    private var currentGlbPath: String = ""
+
+    private val keyLight = EntityManager.get().create()
+    private val fillLight = EntityManager.get().create()
+    private val rimLight = EntityManager.get().create()
+
+    @Volatile
+    var assistantState: AssistantState = AssistantState.STANDBY
+
+    @Volatile
+    var emotionTag: EmotionTag = EmotionTag.NEUTRAL
+
+    private var isResumed = false
+    private val transformMatrix = FloatArray(16)
+
+    init {
+        view.scene = scene
+        view.camera = camera
+        // Neutral monochrome dark backdrop
+        renderer.clearOptions = renderer.clearOptions.apply {
+            clear = true
+            clearColor = floatArrayOf(0.04f, 0.04f, 0.04f, 1.0f)
+        }
+
+        setupStudioLighting()
+        setupCamera()
+
+        uiHelper.renderCallback = object : UiHelper.RendererCallback {
+            override fun onNativeWindowChanged(surface: android.view.Surface) {
+                swapChain?.let { engine.destroySwapChain(it) }
+                swapChain = engine.createSwapChain(surface)
+            }
+
+            override fun onDetachedFromSurface() {
+                swapChain?.let {
+                    engine.destroySwapChain(it)
+                    swapChain = null
+                }
+            }
+
+            override fun onResized(width: Int, height: Int) {
+                view.viewport = Viewport(0, 0, width, height)
+                val aspect = width.toDouble() / maxOf(height, 1).toDouble()
+                camera.setProjection(38.0, aspect, 0.05, 10.0, Camera.Fov.VERTICAL)
+            }
+        }
+        uiHelper.attachTo(surfaceView)
+    }
+
+    private fun setupStudioLighting() {
+        LightManager.Builder(LightManager.Type.DIRECTIONAL)
+            .color(1.0f, 0.96f, 0.92f)
+            .intensity(95_000f)
+            .direction(-0.4f, -0.5f, -0.8f)
+            .castShadows(false)
+            .build(engine, keyLight)
+        scene.addEntity(keyLight)
+
+        LightManager.Builder(LightManager.Type.DIRECTIONAL)
+            .color(0.85f, 0.90f, 1.0f)
+            .intensity(45_000f)
+            .direction(0.6f, -0.2f, -0.6f)
+            .castShadows(false)
+            .build(engine, fillLight)
+        scene.addEntity(fillLight)
+
+        LightManager.Builder(LightManager.Type.DIRECTIONAL)
+            .color(1.0f, 1.0f, 1.0f)
+            .intensity(55_000f)
+            .direction(0.0f, 0.4f, 0.9f)
+            .castShadows(false)
+            .build(engine, rimLight)
+        scene.addEntity(rimLight)
+    }
+
+    private fun setupCamera() {
+        camera.lookAt(
+            0.0, 0.05, 0.52,
+            0.0, 0.05, 0.0,
+            0.0, 1.0, 0.0
+        )
+    }
+
+    fun loadAvatar(assetPath: String) {
+        if (assetPath == currentGlbPath && currentAsset != null) return
+        currentGlbPath = assetPath
+
+        currentAsset?.let { old ->
+            scene.removeEntities(old.entities)
+            assetLoader.destroyAsset(old)
+        }
+        currentAsset = null
+        headEntity = 0
+
+        try {
+            val bytes = context.assets.open(assetPath).use { it.readBytes() }
+            val buffer = ByteBuffer.allocateDirect(bytes.size).put(bytes).apply { flip() }
+            val asset = assetLoader.createAsset(buffer) ?: return
+            resourceLoader.loadResources(asset)
+            asset.releaseSourceData()
+            scene.addEntities(asset.entities)
+            currentAsset = asset
+
+            val rm = engine.renderableManager
+            for (entity in asset.entities) {
+                val inst = rm.getInstance(entity)
+                if (inst != 0 && rm.getMorphTargetCount(inst) > 0) {
+                    headEntity = entity
+                    break
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun onResume() {
+        if (!isResumed) {
+            isResumed = true
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    fun onPause() {
+        isResumed = false
+        Choreographer.getInstance().removeFrameCallback(this)
+    }
+
+    override fun doFrame(frameTimeNanos: Long) {
+        if (!isResumed) return
+        Choreographer.getInstance().postFrameCallback(this)
+
+        val asset = currentAsset
+        if (asset != null) {
+            // Apply morph target weights
+            if (headEntity != 0) {
+                val rm = engine.renderableManager
+                val inst = rm.getInstance(headEntity)
+                if (inst != 0) {
+                    val weights = blendShapeController.computeWeights(frameTimeNanos, assistantState, emotionTag)
+                    val count = minOf(weights.size, rm.getMorphTargetCount(inst))
+                    rm.setMorphWeights(inst, weights, count)
+                }
+            }
+
+            // Apply idle breathing & head micro-drift
+            val (breathY, yawDeg, pitchDeg) = blendShapeController.computeIdleHeadTransform(frameTimeNanos, assistantState)
+            val tm = engine.transformManager
+            val rootInst = tm.getInstance(asset.root)
+            if (rootInst != 0) {
+                Matrix.setIdentityM(transformMatrix, 0)
+                Matrix.translateM(transformMatrix, 0, 0f, breathY, 0f)
+                Matrix.rotateM(transformMatrix, 0, yawDeg, 0f, 1f, 0f)
+                Matrix.rotateM(transformMatrix, 0, pitchDeg, 1f, 0f, 0f)
+                tm.setTransform(rootInst, transformMatrix)
+            }
+        }
+
+        val sc = swapChain ?: return
+        if (renderer.beginFrame(sc, frameTimeNanos)) {
+            renderer.render(view)
+            renderer.endFrame()
+        }
+    }
+
+    fun destroy() {
+        onPause()
+        uiHelper.detach()
+        currentAsset?.let {
+            scene.removeEntities(it.entities)
+            assetLoader.destroyAsset(it)
+        }
+        resourceLoader.destroy()
+        assetLoader.destroy()
+        materialProvider.destroyMaterials()
+        materialProvider.destroy()
+        engine.destroyRenderer(renderer)
+        engine.destroyView(view)
+        engine.destroyScene(scene)
+        engine.destroyCameraComponent(camera.entity)
+        EntityManager.get().destroy(camera.entity)
+        EntityManager.get().destroy(keyLight)
+        EntityManager.get().destroy(fillLight)
+        EntityManager.get().destroy(rimLight)
+        engine.destroy()
+    }
+}
