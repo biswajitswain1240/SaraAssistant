@@ -209,27 +209,39 @@ class AvatarRenderer(
 
         val asset = currentAsset
         if (asset != null) {
-            // Apply morph target weights
-            if (headEntity != 0) {
-                val rm = engine.renderableManager
-                val inst = rm.getInstance(headEntity)
-                if (inst != 0) {
-                    val weights = blendShapeController.computeWeights(frameTimeNanos, assistantState, emotionTag)
-                    val count = minOf(weights.size, rm.getMorphTargetCount(inst))
-                    rm.setMorphWeights(inst, weights, count)
+            try {
+                // Apply morph target weights (3rd arg is offset = 0, NOT count!)
+                if (headEntity != 0) {
+                    val rm = engine.renderableManager
+                    val inst = rm.getInstance(headEntity)
+                    if (inst != 0) {
+                        val morphCount = rm.getMorphTargetCount(inst)
+                        if (morphCount > 0) {
+                            val rawWeights = blendShapeController.computeWeights(frameTimeNanos, assistantState, emotionTag)
+                            val weights = if (rawWeights.size == morphCount) rawWeights else rawWeights.copyOf(morphCount)
+                            rm.setMorphWeights(inst, weights, 0)
+                        }
+                    }
                 }
-            }
 
-            // Apply idle breathing & expressive talk-time head reactions
-            val (breathY, yawDeg, pitchDeg) = blendShapeController.computeIdleHeadTransform(frameTimeNanos, assistantState, emotionTag)
-            val tm = engine.transformManager
-            val rootInst = tm.getInstance(asset.root)
-            if (rootInst != 0) {
-                Matrix.setIdentityM(transformMatrix, 0)
-                Matrix.translateM(transformMatrix, 0, 0f, breathY, 0f)
-                Matrix.rotateM(transformMatrix, 0, yawDeg, 0f, 1f, 0f)
-                Matrix.rotateM(transformMatrix, 0, pitchDeg, 1f, 0f, 0f)
-                tm.setTransform(rootInst, transformMatrix)
+                // Update skinning bone matrices if present
+                try {
+                    asset.instance?.animator?.updateBoneMatrices()
+                } catch (_: Throwable) {
+                }
+
+                // Apply idle breathing & expressive talk-time head reactions
+                val (breathY, yawDeg, pitchDeg) = blendShapeController.computeIdleHeadTransform(frameTimeNanos, assistantState, emotionTag)
+                val tm = engine.transformManager
+                val rootInst = tm.getInstance(asset.root)
+                if (rootInst != 0) {
+                    Matrix.setIdentityM(transformMatrix, 0)
+                    Matrix.translateM(transformMatrix, 0, 0f, breathY, 0f)
+                    Matrix.rotateM(transformMatrix, 0, yawDeg, 0f, 1f, 0f)
+                    Matrix.rotateM(transformMatrix, 0, pitchDeg, 1f, 0f, 0f)
+                    tm.setTransform(rootInst, transformMatrix)
+                }
+            } catch (_: Throwable) {
             }
         }
 
